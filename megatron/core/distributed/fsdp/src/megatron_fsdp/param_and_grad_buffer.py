@@ -2132,6 +2132,10 @@ class ParamAndGradBuffer:
         # Buckets whose main gradient shard has been reduced over DP-Outer since the gradient
         # buffers were last zeroed.
         self.outer_fsdp_group_reduced_buckets: Set[int] = set()
+        # With overlap_transpose_weight_gather: groups whose unsharded transpose weight buffer
+        # still has to be gathered after quantization, and the event of the last one issued.
+        self.pending_transpose_weight_gathers: Set[int] = set()
+        self.transpose_weight_gather_event: Optional[torch.cuda.Event] = None
         # User buffer registration related settings
         if self.ddp_config.nccl_ub:
             assert nccl_allocator is not None, (
@@ -3573,6 +3577,8 @@ class ParamAndGradBuffer:
         If FP8 parameters are utilized, this function will quantize the high-precision
         main weights prior to installation into the model compute weight buffers.
         """
+        # A transpose gather issued since the last copy may still read these buffers.
+        self.wait_for_transpose_weight_gather()
         dense_param_quantize_kwargs = {
             "model_params": [],
             "main_params": [],
@@ -3743,24 +3749,19 @@ class ParamAndGradBuffer:
         )
         _fp8_quantize_params(dense_param_quantize_kwargs, expert_param_quantize_kwargs)
 
-        self._all_gather_unsharded_transpose_weights()
+        if self.ddp_config.overlap_transpose_weight_gather:
+            # Each group is gathered right after its first row-wise gather of the next forward
+            # (AllGatherPipeline), and the backward waits for it (finish_transpose_weight_gather).
+            self.pending_transpose_weight_gathers = set(self._unsharded_transpose_weight_groups())
+        else:
+            self._all_gather_unsharded_transpose_weights()
 
-    @torch.no_grad()
-    # Excluded from coverage because it runs only for MXFP8 parameters, which no unit test
-    # constructs: the mxfp8 cases are launched on the H100 runners, where they skip on device
-    # capability, and Blackwell only launches files carrying the launch_on_gb200 marker.
-    def _all_gather_unsharded_transpose_weights(self):  # pragma: no cover
-        """Complete the column-wise FP8 weight buffer from every rank's optimizer shard.
-
-        Quantization writes only the region of the weight buffers that this rank optimizes, because
-        the main weights it reads from are sharded. The row-wise buffer is completed by the
-        parameter all-gather that runs before the forward pass, but that gather only ever selects
-        the row-wise buffer; the transpose buffer is selected only by the pre-backward gather, which
-        does not run when the compute weights are unsharded ("optim" and "optim_grads"). Left alone,
-        the backward pass reads column-wise weights that were last written at initialization
-        outside of this rank's own shard.
-        """
-        for group in self.parameter_groups:
+    def _unsharded_transpose_weight_groups(self) -> List[int]:
+        """IDs of the parameter groups whose transpose weight buffer is unsharded while the
+        optimizer shards the main weights, so nothing but `_all_gather_unsharded_transpose_weights`
+        completes it after quantization."""
+        group_ids = []
+        for group_id, group in enumerate(self.parameter_groups):
             mbuf = group.main_weight_buffer
             tbuf = group.transpose_weight_buffer
             if mbuf is None or tbuf is None or tbuf.data is None:
@@ -3771,6 +3772,73 @@ class ParamAndGradBuffer:
                 continue
             if tbuf.data_parallel_group.size() == 1:
                 continue
+            group_ids.append(group_id)
+        return group_ids
+
+    def gather_pending_transpose_weights(
+        self, group_ids: List[int], stream: torch.cuda.Stream
+    ) -> None:
+        """Issue the deferred transpose weight gathers of `group_ids` on `stream`, which must
+        already be ordered after quantization, and record an event for the backward to wait on."""
+        if torch.cuda.is_current_stream_capturing():
+            # A replay of the captured forward may follow a new quantization, so capture the
+            # gathers whatever is pending now.
+            pending = set(self._unsharded_transpose_weight_groups())
+        else:
+            pending = self.pending_transpose_weight_gathers
+        ready = [group_id for group_id in group_ids if group_id in pending]
+        if not ready:
+            return
+        self.pending_transpose_weight_gathers.difference_update(ready)
+        with torch.cuda.stream(stream):
+            self._all_gather_unsharded_transpose_weights(ready)
+            if self.transpose_weight_gather_event is not None:
+                # Keep one event covering every issued gather, even across streams.
+                stream.wait_event(self.transpose_weight_gather_event)
+            self.transpose_weight_gather_event = stream.record_event()
+
+    def finish_transpose_weight_gather(self) -> None:
+        """Make the current stream ready to read every transpose weight buffer: gather the groups
+        that no forward gather reached and wait for those already issued. Idempotent."""
+        if self.pending_transpose_weight_gathers:
+            pending = sorted(self.pending_transpose_weight_gathers)
+            self.pending_transpose_weight_gathers.clear()
+            self._all_gather_unsharded_transpose_weights(pending)
+        self.wait_for_transpose_weight_gather()
+
+    def wait_for_transpose_weight_gather(self) -> None:
+        """Order the current stream after the last transpose weight gather issued on a side
+        stream, if any."""
+        if self.transpose_weight_gather_event is not None:
+            torch.cuda.current_stream().wait_event(self.transpose_weight_gather_event)
+            self.transpose_weight_gather_event = None
+
+    @torch.no_grad()
+    # Excluded from coverage because it runs only for MXFP8 parameters, which no unit test
+    # constructs on the H100 runners (the mxfp8 cases skip on device capability there); its
+    # deferred use is tested by test_mfsdp_transpose_weight_gather.py on Blackwell.
+    def _all_gather_unsharded_transpose_weights(
+        self, group_ids: Optional[List[int]] = None
+    ):  # pragma: no cover
+        """Complete the column-wise FP8 weight buffer from every rank's optimizer shard.
+
+        Quantization writes only the region of the weight buffers that this rank optimizes, because
+        the main weights it reads from are sharded. The row-wise buffer is completed by the
+        parameter all-gather that runs before the forward pass, but that gather only ever selects
+        the row-wise buffer; the transpose buffer is selected only by the pre-backward gather, which
+        does not run when the compute weights are unsharded ("optim" and "optim_grads"). Left alone,
+        the backward pass reads column-wise weights that were last written at initialization
+        outside of this rank's own shard.
+
+        Args:
+            group_ids (Optional[List[int]]): Gather only these groups, which must come from
+                `_unsharded_transpose_weight_groups`. Defaults to all of them.
+        """
+        if group_ids is None:
+            group_ids = self._unsharded_transpose_weight_groups()
+        for group_id in group_ids:
+            group = self.parameter_groups[group_id]
+            tbuf = group.transpose_weight_buffer
             helper = group.hfsdp_helper_wtbuf
             if helper is None:
                 _assert_shard_index_matches_group(tbuf, "transpose weight all-gather")
@@ -5137,6 +5205,10 @@ class AllGatherPipeline:
                         # All-gather the module weights from each FSDP buffer shard
                         # into an allocated bucket containing unsharded weights.
                         self.async_bucket_gather(bucket_id, bwd)
+
+            if not bwd:
+                # Queued behind the row-wise gather so the forward never waits on it.
+                self.buffer.gather_pending_transpose_weights(buckets, all_gather_stream)
 
             # Replace the parameter all-gather event with coalescing event.
             for bucket_id in buckets:

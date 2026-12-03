@@ -986,6 +986,9 @@ class MegatronFSDP(torch.nn.Module):
             for sub_module in module.modules():
                 sub_module._training_state = TrainingState.PRE_BACKWARD
 
+            # Can run before the root pre-backward hook (e.g. 1F1B overlap), so finish here too.
+            self.param_and_grad_buffer.finish_transpose_weight_gather()
+
             param_list = _param_list_for_submodule_unshard(module, "backward")
 
             # All-gather / unshard the module parameters before the backward pass.
@@ -1007,6 +1010,10 @@ class MegatronFSDP(torch.nn.Module):
             if self._root_pre_backward_hook_issued:
                 return
             self._root_pre_backward_hook_issued = True
+
+            # The backward reads the column-wise weights that overlap_transpose_weight_gather
+            # left to the forward pass.
+            self.param_and_grad_buffer.finish_transpose_weight_gather()
 
             if any_sharding_strategy_in(self.ddp_config, ["optim_grads_params"]):
                 for sub_module in root_module.modules():

@@ -109,6 +109,7 @@ def fully_shard_model(
     cuda_graph_mode: bool = False,
     maxpool_double_buffer: bool = False,
     hfsdp_param_gather_overlap: bool = False,
+    overlap_transpose_weight_gather: bool = False,
 ) -> torch.nn.Module:
     """
     Fully-shard the model for Megatron-FSDP. This wraps the model in a MegatronFSDP
@@ -223,6 +224,10 @@ def fully_shard_model(
         hfsdp_param_gather_overlap (bool):
             Whether to pipeline HFSDP parameter all-gathers across DP-Outer and DP-Inner.
             Defaults to False.
+
+        overlap_transpose_weight_gather (bool):
+            Whether to defer the all-gather of unsharded MXFP8 transpose weight buffers from
+            the optimizer step to the next forward pass. Defaults to False.
 
         sync_model_each_microbatch (bool): Whether to sync parameters and install gradients on
             each training step. When disabled, Megatron-FSDP will overlap reduce-scatter with
@@ -419,6 +424,7 @@ def fully_shard_model(
         overlap_grad_reduce=overlap_grad_reduce,
         overlap_param_gather=overlap_param_gather,
         hfsdp_param_gather_overlap=hfsdp_param_gather_overlap,
+        overlap_transpose_weight_gather=overlap_transpose_weight_gather,
         average_in_collective=average_in_collective,
         keep_fp8_transpose_cache=keep_fp8_transpose_cache,  # pylint: disable=C0301
         nccl_ub=nccl_ub,
@@ -782,6 +788,7 @@ def fully_shard(
     cuda_graph_mode: bool = False,
     maxpool_double_buffer: bool = False,
     hfsdp_param_gather_overlap: bool = False,
+    overlap_transpose_weight_gather: bool = False,
 ) -> tuple[MegatronFSDP, torch.optim.Optimizer]:
     """
     Fully shard the model and the optimizer for Megatron-FSDP.
@@ -822,6 +829,7 @@ def fully_shard(
         overlap_grad_reduce=overlap_grad_reduce,
         overlap_param_gather=overlap_param_gather,
         hfsdp_param_gather_overlap=hfsdp_param_gather_overlap,
+        overlap_transpose_weight_gather=overlap_transpose_weight_gather,
         sync_model_each_microbatch=sync_model_each_microbatch,
         preproc_state_dict_for_dcp_ckpt=preproc_state_dict_for_dcp_ckpt,
         report_nan_in_param_grad=report_nan_in_param_grad,

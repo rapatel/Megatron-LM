@@ -214,6 +214,14 @@ class DistributedDataParallelConfig:
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
 
+    overlap_transpose_weight_gather: bool = False
+    """Megatron-FSDP v1 only. If true, defer the all-gather of the unsharded column-wise
+    (transpose) MXFP8 weight buffers ("optim" and "optim_grads" sharding) from the end of
+    copy_main_weights_to_model_weights() to the next forward pass, where each bucket's gather is
+    queued right after its row-wise gather; the backward pass waits for them. Removes a
+    synchronous all-gather from the optimizer step. No effect without such buffers.
+    """
+
     def __post_init__(self):
         import os
 

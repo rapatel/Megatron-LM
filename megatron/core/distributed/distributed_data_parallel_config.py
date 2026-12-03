@@ -317,6 +317,14 @@ class DistributedDataParallelConfig:
     Only effective with ``outer_dp_sharding_strategy='optim'``.
     """
 
+    overlap_transpose_weight_gather: bool = False
+    """Megatron-FSDP v1 only. If true, defer the all-gather of the unsharded column-wise
+    (transpose) MXFP8 weight buffers ("optim" and "optim_grads" sharding) from the end of
+    copy_main_weights_to_model_weights() to the next forward pass, where each bucket's gather is
+    queued right after its row-wise gather; the backward pass waits for them. Removes a
+    synchronous all-gather from the optimizer step. No effect without such buffers.
+    """
+
     def finalize(self) -> None:
         """Resolve local defaults after recipe edits and before wrapper construction.
 
@@ -403,6 +411,10 @@ class DistributedDataParallelConfig:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP.")
             if self.megatron_fsdp_version != 2:
                 raise ValueError("overlap_outer_communication requires Megatron-FSDP v2.")
+        if self.overlap_transpose_weight_gather and not (
+            self.use_megatron_fsdp and self.megatron_fsdp_version == 1
+        ):
+            raise ValueError("overlap_transpose_weight_gather requires Megatron-FSDP v1.")
 
         if self.nccl_ub and not is_torch_min_version("2.11.0a0"):
             if 'expandable_segments:True' in os.getenv('PYTORCH_CUDA_ALLOC_CONF', '').split(','):

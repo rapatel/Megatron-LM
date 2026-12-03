@@ -3070,6 +3070,11 @@ def _add_distributed_args(parser):
                             'DP-Outer is prefetched one FSDP unit beyond the existing '
                             'DP-Inner prefetch frontier. '
                             'Only effective with --outer-dp-sharding-strategy=optim.')
+    group.add_argument('--overlap-transpose-weight-gather', action='store_true',
+                       help='Megatron-FSDP v1 with MXFP8 parameters and optim or optim_grads '
+                            'sharding: gather the unsharded column-wise (transpose) weights '
+                            'during the next forward pass instead of synchronously at the end '
+                            'of the optimizer step.')
     group.add_argument('--no-gradient-reduce-div-fusion', action='store_false', dest='gradient_reduce_div_fusion',
                        help='If not set, fuse the division in gradient reduce.')
     group.add_argument('--fsdp-double-buffer', action='store_true',
